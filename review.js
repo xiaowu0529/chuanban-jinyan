@@ -115,9 +115,17 @@ try {
 }
 
 async function start(){
+  const firstGeometry=fetch('./surfaces/geometry-00.bin.gz');
+  // Fetch textures concurrently, but show geometry without waiting for them.
+  const texturePack=Promise.all([
+    fetch('./surfaces/textures.json').then(r=>{if(!r.ok)throw Error(r.status);return r.json();}),
+    fetch('./surfaces/textures.bin',{priority:'low'}).then(r=>{if(!r.ok)throw Error(r.status);return r.blob();})
+  ]);
+  texturePack.catch(()=>{});
+
   const data=await (await fetch('./surfaces/manifest.json')).json();
   const buffers=await Promise.all(Array.from({length:data.chunks},async (_,i)=>{
-    const response=await fetch('./surfaces/geometry-'+String(i).padStart(2,'0')+'.bin.gz');
+    const response=await (i===0?firstGeometry:fetch('./surfaces/geometry-'+String(i).padStart(2,'0')+'.bin.gz'));
     return new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
   }));
   const renderer=new T.WebGLRenderer({antialias:true});
@@ -138,14 +146,31 @@ async function start(){
     new T.Plane(new T.Vector3(0,0,1),bounds[3]-5600)
   ];
   const loader=new T.TextureLoader();
-  const mats=data.materials.map(({color,texture,opacity,cutout})=>{
-    const map=texture?loader.load('./surfaces/'+texture,()=>draw()):null;
-    if(map){
-      map.colorSpace=T.SRGBColorSpace;map.wrapS=map.wrapT=T.RepeatWrapping;map.anisotropy=4;
-    }
-    return new T.MeshStandardMaterial({color:map?0xffffff:new T.Color().setRGB(...color.map(x=>x/255),T.SRGBColorSpace),
-      map,opacity,transparent:opacity<.99,depthWrite:opacity>=.99,alphaTest:cutout?.4:0,side:T.DoubleSide,roughness:.85,clippingPlanes:cut});
-  });
+  const mats=data.materials.map(({color,opacity,cutout})=>new T.MeshStandardMaterial({
+    color:new T.Color().setRGB(...color.map(x=>x/255),T.SRGBColorSpace),
+    opacity,transparent:opacity<.99,depthWrite:opacity>=.99,alphaTest:cutout?.4:0,
+    side:T.DoubleSide,roughness:.85,clippingPlanes:cut
+  }));
+  let textureRedraw=0;
+  function paintTexture(){
+    if(!textureRedraw)textureRedraw=requestAnimationFrame(()=>{textureRedraw=0;draw();});
+  }
+  function loadTextures(pack){
+    const shared=new Map();
+    data.materials.forEach(({texture},i)=>{
+      if(!texture)return;
+      let map=shared.get(texture);
+      if(!map){
+        const entry=pack?.[0][texture];
+        const url=entry?URL.createObjectURL(pack[1].slice(entry[0],entry[0]+entry[1],'image/webp')):'./surfaces/'+texture;
+        const release=()=>{if(entry)URL.revokeObjectURL(url);};
+        map=loader.load(url,()=>{release();paintTexture();},undefined,release);
+        map.colorSpace=T.SRGBColorSpace;map.wrapS=map.wrapT=T.RepeatWrapping;map.anisotropy=4;
+        shared.set(texture,map);
+      }
+      mats[i].map=map;mats[i].color.setHex(0xffffff);mats[i].needsUpdate=true;
+    });
+  }
   const cache=new Map();
   const maskAll=data.views.reduce((mask,view)=>mask|BigInt(view.mask),0n);
   function add(id,parent,inherited,parentMask){
@@ -423,6 +448,10 @@ async function start(){
   reset();
   updateMode();
   if(active!==overview)focusSpace(active);
+  // Let the first usable model frame reach the screen before decoding textures.
+  requestAnimationFrame(()=>requestAnimationFrame(()=>{
+    texturePack.then(loadTextures,()=>loadTextures(null));
+  }));
 }
 
 function buildSoft(){
